@@ -12,6 +12,7 @@
     # ---------------------------------------------------------------------
     APPDIR=$(cd "$(dirname "$0")" || exit 1;pwd)
     cd "${APPDIR}" || exit 1
+    PATH="/usr/syno/bin:/usr/syno/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/usr/bin:/var/packages/ContainerManager/target/usr/bin:${PATH}"
 
     source ./includes/functions.sh
 
@@ -72,7 +73,7 @@
 # ---------------------------------------------------------------------
     if ! mkdir "${LOCKFILE}" 2>/dev/null; then
         if [ -d "${LOCKFILE}" ]; then
-            lock_pid=$(cat "${LOCKFILE}/pid" 2>/dev/null)
+            lock_pid=$(cat "${LOCKFILE}/pid" 2>/dev/null || true)
             if [ -n "${lock_pid}" ] && kill -0 "${lock_pid}" 2>/dev/null; then
                 echo "synOCR is already running (PID: ${lock_pid})"
                 exit 1
@@ -104,11 +105,20 @@
 
 # check DSM version:
 # -------------------------------------
-    if [ "$(synogetkeyvalue /etc.defaults/VERSION majorversion)" -ge 7 ]; then
+    dsm_major_local=$(grep "^majorversion" /etc.defaults/VERSION | cut -d '"' -f2)
+    [ -z "${dsm_major_local}" ] && dsm_major_local=7
+    if [ "${dsm_major_local}" -ge 7 ]; then
         dsm_version=7
     else
         dsm_version=6
     fi
+
+    # Resolve command paths for non-interactive invocations.
+    synopkg_bin=$(command -v synopkg 2>/dev/null || true)
+    [ -z "${synopkg_bin}" ] && [ -x /usr/syno/bin/synopkg ] && synopkg_bin=/usr/syno/bin/synopkg
+    docker_bin=$(command -v docker 2>/dev/null || true)
+    [ -z "${docker_bin}" ] && [ -x /usr/local/bin/docker ] && docker_bin=/usr/local/bin/docker
+    [ -z "${docker_bin}" ] && [ -x /var/packages/ContainerManager/target/usr/bin/docker ] && docker_bin=/var/packages/ContainerManager/target/usr/bin/docker
 
 
 # load configuration:
@@ -241,9 +251,18 @@
     fi
     echo "DB-version:               $(sqlite3 ./etc/synOCR.sqlite "SELECT value_1 FROM system WHERE key='db_version'")"
     echo "system-ID:                $(sqlite3 ./etc/synOCR.sqlite "SELECT value_1 FROM system WHERE key='UUID'")"
-    echo "used image (created):     ${dockercontainer} ($(docker inspect -f '{{ .Created }}' "${dockercontainer}" 2>/dev/null | awk -F. '{print $1}'))"
-    echo "ContainerManager:         $(synopkg version ContainerManager)"
-    echo "docker version:           $(docker --version)"
+    if [ -n "${docker_bin}" ]; then
+        echo "used image (created):     ${dockercontainer} ($("${docker_bin}" inspect -f '{{ .Created }}' "${dockercontainer}" 2>/dev/null | awk -F. '{print $1}'))"
+        echo "docker version:           $("${docker_bin}" --version)"
+    else
+        echo "used image (created):     ${dockercontainer} (docker not found)"
+        echo "docker version:           docker not found"
+    fi
+    if [ -n "${synopkg_bin}" ]; then
+        echo "ContainerManager:         $(${synopkg_bin} version ContainerManager 2>/dev/null)"
+    else
+        echo "ContainerManager:         synopkg not found"
+    fi
 
     [ ${delay:-0} -ne 0 ] && echo "OCR delay:                ${delay:-0} seconds"
 
@@ -377,7 +396,7 @@
     [ "${loglevel}" = 2 ] && \
     echo "PATH-Variable:            $PATH"
     echo -n "Docker test:              "
-    if docker --version 2>/dev/null | grep -q "version"  ; then
+    if [ -n "${docker_bin}" ] && "${docker_bin}" --version 2>/dev/null | grep -q "version"  ; then
         echo "OK"
     else
         echo "WARNING: Docker could not be found. Please check if the Docker package has been installed!"
@@ -459,14 +478,18 @@ update_dockerimage()
 
     check_date=$(date +%Y-%m-%d)
 
+    if [ -z "${docker_bin}" ]; then
+        return 0
+    fi
+
     if echo "${dockercontainer}" | grep -qE "latest$" && [ "${dockerimageupdate}" = 1 ] && [[ ! $(sqlite3 ./etc/synOCR.sqlite "SELECT date_checked FROM dockerupdate WHERE image='${dockercontainer}' ") = "${check_date}" ]]; then
         printf "\n  %s\n  | %-80s|\n  %s\n\n" "${dashline1}" "checks for ocrmypdf image update:" "${dashline1}"
         echo -n "${log_indent}➜ update image [${dockercontainer}] ➜ "
-        updatelog=$(docker pull "${dockercontainer}" 2>/dev/null)
+        updatelog=$("${docker_bin}" pull "${dockercontainer}" 2>/dev/null)
 
     # purge only untaged ocrmypdf images:
-        if docker images -f "dangling=true" --format "{{.ID}}:{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -q "ocrmypdf"; then 
-            log_purge=$(docker rmi -f "$(docker images -f "dangling=true" --format "{{.ID}}:{{.Repository}}:{{.Tag}}" 2>/dev/null | grep "ocrmypdf" | awk -F: '{print $1}')" 2>/dev/null)
+        if "${docker_bin}" images -f "dangling=true" --format "{{.ID}}:{{.Repository}}:{{.Tag}}" 2>/dev/null | grep -q "ocrmypdf"; then 
+            log_purge=$("${docker_bin}" rmi -f "$("${docker_bin}" images -f "dangling=true" --format "{{.ID}}:{{.Repository}}:{{.Tag}}" 2>/dev/null | grep "ocrmypdf" | awk -F: '{print $1}')" 2>/dev/null)
         else
             log_purge="nothing to do ..."
         fi
@@ -570,7 +593,12 @@ OCRmyPDF()
         "$@"
     }
 
-    run_and_log docker run \
+    if [ -z "${docker_bin}" ]; then
+        echo "docker not found in PATH"
+        return 1
+    fi
+
+    run_and_log "${docker_bin}" run \
         --rm \
         --name synOCR \
         --network none \
@@ -1579,10 +1607,10 @@ copy_attributes()
 
 # adjust file permissions and date;
 # ---------------------------------------------------------------------
-    cp --attributes-only -p "${source_file}" "${target_file}"
-    touch --reference="${source_file}" "${target_file}"
-    chmod 664 "${target_file}"
-    synoacltool -enforce-inherit "${target_file}"
+    cp --attributes-only -p "${source_file}" "${target_file}" 2>/dev/null || true
+    touch --reference="${source_file}" "${target_file}" 2>/dev/null || true
+    chmod 664 "${target_file}" 2>/dev/null || true
+    synoacltool -enforce-inherit "${target_file}" 2>/dev/null || true
 
 }
 
@@ -1599,6 +1627,41 @@ replace_variables()
      | sed "s~§pagecount~${pagecount_latest}~g;s~§pagecounttotal~${global_pagecount_new}~g;s~§filecounttotal~${global_ocrcount_new}~g;s~§pagecountprofile~${pagecount_profile_new}~g;s~§filecountprofile~${ocrcount_profile_new}~g" \
      | sed "s~§docr~${date_dd}~g;s~§mocr~${date_mm}~g;s~§yocr2~${date_yy:2}~g;s~§yocr4~${date_yy}~g;s~§yocr~${date_yy}~g" 
 
+}
+
+
+store_keyword_trend()
+{
+#########################################################################################
+# Persist top keyword candidates per document for later trend analysis                  #
+#########################################################################################
+    local input_name="${1}"
+    local output_path="${2}"
+    local search_text_file="${3}"
+    local output_name
+    local trend_log
+
+    [ "${python_check}" != "ok" ] && return 0
+    [ ! -f "${search_text_file}" ] && return 0
+    [ ! -f "${output_path}" ] && return 0
+
+    output_name="$(basename "${output_path}")"
+    trend_log=$(python3 ./includes/keyword_trending.py \
+                            --db "./etc/synOCR.sqlite" \
+                            --text-file "${search_text_file}" \
+                            --profile-id "${profile_ID}" \
+                            --profile "${profile}" \
+                            --input-name "${input_name}" \
+                            --output-name "${output_name}" \
+                            --input-path "${input}" \
+                            --output-path "${output_path}" \
+                            --top-n 10 2>&1)
+
+    if [ "$?" -eq 0 ]; then
+        [ "${loglevel}" = 2 ] && echo "${log_indent}keyword trend saved: ${trend_log}"
+    else
+        echo "${log_indent}⚠ keyword trend save failed: ${trend_log}"
+    fi
 }
 
 
@@ -1670,7 +1733,6 @@ rename()
             documentTitle=$(replace_variables "${documentTitle}")
 
             py_meta="'/Author': '${documentAuthor}',"
-            py_meta="$(printf "${py_meta}\n'/Title': \'${documentTitle}\',")"
             # shellcheck disable=SC2059  # Don't warn about "variables in the printf format string" in this function
             py_meta="$(printf "${py_meta}\n'/Keywords': \'$( echo "${meta_keyword_list}" | sed -e "s/^${tagsymbol}//g" )\',")"
             # shellcheck disable=SC2059  # Don't warn about "variables in the printf format string" in this function
@@ -2134,6 +2196,7 @@ prepare_target_path()
     local target_dir_path="${1%/}/"
     local target_filename="$2"
     local base ext source_counter=0
+    local max_base_len=160
 
     # Quelldateinamen parsen
     if [[ "$target_filename" =~ ^(.*)\ \(([0-9]+)\)\.([^.]*)$ ]]; then
@@ -2147,6 +2210,19 @@ prepare_target_path()
         base="$target_filename"
         ext=""
     fi
+
+    # Keep filenames short enough for filesystem limits.
+    if [ "${#base}" -gt "${max_base_len}" ]; then
+        local base_hash
+        local keep_len=$((max_base_len - 12))
+        base_hash=$(printf '%s' "${base}" | cksum | awk '{print $1}')
+        [ "${keep_len}" -lt 40 ] && keep_len=40
+        base="${base:0:${keep_len}}_${base_hash}"
+        echo "${log_indent}➜ target filename shortened to avoid path limit"
+    fi
+
+    # Normalize whitespace in filenames.
+    base="${base// /_}"
 
     # Prüfen, ob der Quellzähler direkt verwendet werden kann
     if ((source_counter > 0)); then
@@ -2284,6 +2360,17 @@ while read -r input1 ; do
 # ---------------------------------------------------------------------
     work_tmp_step1="${work_tmp_main%/}/step1_tmp_$(uuidgen)/"
     mkdir -p "${work_tmp_step1}"
+
+    # Normalize source filename before processing.
+    source_basename="${input1##*/}"
+    if [[ "${source_basename}" == *" "* ]]; then
+        source_dir="${input1%/*}"
+        normalized_source_basename="${source_basename// /_}"
+        prepare_target_path "${source_dir}" "${normalized_source_basename}"
+        mv "${input1}" "${output}"
+        echo "${log_indent}➜ source filename normalized: ${source_basename} -> ${output##*/}"
+        input1="${output}"
+    fi
 
     printf "\n"
     filename="${input1##*/}"
@@ -2656,7 +2743,7 @@ while read -r input1 ; do
             mkdir "${INPUTDIR}ERRORFILES"
         fi
 
-        prepare_target_path "${INPUTDIR}ERRORFILES" "${input1}"
+        prepare_target_path "${INPUTDIR}ERRORFILES" "${filename}"
 
         mv "${input1}" "${output}"
         [ "${loglevel}" != 0 ] && cp "${current_logfile}" "${output}.log"
@@ -2828,6 +2915,7 @@ while read -r input ; do
 # ---------------------------------------------------------------------
     printf "\n  %s\n  | %-80s|\n  %s\n\n" "${dashline1}" "rename and sort to target folder:" "${dashline1}"
     rename
+    store_keyword_trend "${filename}" "${output}" "${searchfile}"
     printf "\n%s\n\n" "${log_indent}[runtime up to now:    $(sec_to_time $(( $(date +%s) - date_start_file )))]"
 
     printf "\n  %s\n  | %-80s|\n  %s\n\n" "${dashline1}" "final tasks:" "${dashline1}"
@@ -2836,7 +2924,11 @@ while read -r input ; do
 # Notification:
 # ---------------------------------------------------------------------
     # notify message in user/rule defined language:
-    lang_notify_file_job_successful=$(synogetkeyvalue "./lang/lang_${notify_lang}.txt" lang_notify_file_job_successful)
+    if command -v synogetkeyvalue >/dev/null 2>&1; then
+        lang_notify_file_job_successful=$(synogetkeyvalue "./lang/lang_${notify_lang}.txt" lang_notify_file_job_successful)
+    else
+        lang_notify_file_job_successful=$(grep "^lang_notify_file_job_successful=" "./lang/lang_${notify_lang}.txt" | cut -d '=' -f2-)
+    fi
 
     file_notify=$(basename "${output}")
     # DSM Message:

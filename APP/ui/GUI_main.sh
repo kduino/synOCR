@@ -9,11 +9,17 @@
 
 PATH=$PATH:/usr/local/bin:/opt/usr/bin
 dsm_major=$(grep "^majorversion" /etc.defaults/VERSION | cut -d '"' -f2 )
+cache_dir="./etc/cache"
+[ -d "${cache_dir}" ] || mkdir -p "${cache_dir}"
+count_cache_file="${cache_dir}/main_count_input_file.cache"
+count_cache_ttl=15
+update_cache_ttl=21600
 
 # Read file status:
 # ---------------------------------------------------------------------
-    # Count of unfinished PDF files:
-    count_input_file=0
+count_open_input_files() {
+    # Count of unfinished PDF/image files.
+    local count_input_file_local=0
 
     while read -r entry ; do
         INPUTDIR=$(echo "$entry" | awk -F'\t' '{print $1}')
@@ -39,20 +45,23 @@ dsm_major=$(grep "^majorversion" /etc.defaults/VERSION | cut -d '"' -f2 )
             # is suffix
             SearchPraefix="${SearchPraefix%?}"
             if [[ "$exclusion" = false ]] ; then
-                count_input_file=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*${SearchPraefix}\.${source_file_type}$" -type f -printf '.' | wc -c ) + count_input_file ))
+                count_input_file_local=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*${SearchPraefix}\.${source_file_type}$" -type f -printf '.' | wc -c ) + count_input_file_local ))
             elif [[ "$exclusion" = true ]] ; then
-                count_input_file=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*\.${source_file_type}$" -not -iname "*${SearchPraefix}.*" -type f -printf '.' | wc -c ) + count_input_file ))
+                count_input_file_local=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*\.${source_file_type}$" -not -iname "*${SearchPraefix}.*" -type f -printf '.' | wc -c ) + count_input_file_local ))
             fi
         else
             # is prefix
             SearchPraefix="${SearchPraefix%%\$}"
             if [[ "$exclusion" = false ]] ; then
-                count_input_file=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}${SearchPraefix}.*\.${source_file_type}$" -type f -printf '.' | wc -c ) + count_input_file ))
+                count_input_file_local=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}${SearchPraefix}.*\.${source_file_type}$" -type f -printf '.' | wc -c ) + count_input_file_local ))
             elif [[ "$exclusion" = true ]] ; then
-                count_input_file=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*\.${source_file_type}$" -not -iname "${SearchPraefix}*" -type f -printf '.' | wc -c ) + count_input_file ))
+                count_input_file_local=$(( $(find "${INPUTDIR}" -maxdepth 1 -regex "${INPUTDIR}.*\.${source_file_type}$" -not -iname "${SearchPraefix}*" -type f -printf '.' | wc -c ) + count_input_file_local ))
             fi
         fi
     done <<< "$(sqlite3 -separator $'\t' ./etc/synOCR.sqlite "SELECT INPUTDIR, SearchPraefix, img2pdf FROM config WHERE active='1' ")"
+
+    echo "${count_input_file_local}"
+}
 
 # manual synOCR start:
 # ---------------------------------------------------------------------
@@ -97,11 +106,24 @@ dsm_major=$(grep "^majorversion" /etc.defaults/VERSION | cut -d '"' -f2 )
 
 # check inotifywait:
 # ---------------------------------------------------------------------
-    [ "$(which inotifywait)" ] && inotify_tools_ready=1 || inotify_tools_ready=0
+    command -v inotifywait >/dev/null 2>&1 && inotify_tools_ready=1 || inotify_tools_ready=0
 
 # Body:
 # ---------------------------------------------------------------------
 if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
+    now_epoch=$(date +%s)
+    count_input_file=""
+    if [ -f "${count_cache_file}" ]; then
+        read -r count_cache_ts count_cache_value < "${count_cache_file}"
+        if [[ "${count_cache_ts}" =~ ^[0-9]+$ ]] && [[ "${count_cache_value}" =~ ^[0-9]+$ ]] && [ $((now_epoch - count_cache_ts)) -lt "${count_cache_ttl}" ]; then
+            count_input_file="${count_cache_value}"
+        fi
+    fi
+    if [ -z "${count_input_file}" ]; then
+        count_input_file=$(count_open_input_files)
+        printf '%s %s\n' "${now_epoch}" "${count_input_file}" > "${count_cache_file}"
+    fi
+
     # -> Headline
 
     echo '
@@ -109,7 +131,11 @@ if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
 #   echo '<p>&nbsp;</p>'
 
     # monitoring active?:
-    PID=$(ps aux | grep -v "grep" | grep -E "inotifywait.*--fromfile.*inotify.list" | awk -F' ' '{print $2}')
+    if command -v pgrep >/dev/null 2>&1; then
+        PID=$(pgrep -f "inotifywait.*--fromfile.*inotify.list" | head -n 1)
+    else
+        PID=$(ps aux | grep -v "grep" | grep -E "inotifywait.*--fromfile.*inotify.list" | awk -F' ' '{print $2}')
+    fi
     if [ -n "${PID}" ]; then
         # pulsate icon, if monitoring are running
         css_pulsate='class="pulsate"'
@@ -120,7 +146,7 @@ if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
         monitored_folders="/usr/syno/synoman/webman/3rdparty/synOCR/etc/inotify.list"
         sqlite3 /usr/syno/synoman/webman/3rdparty/synOCR/etc/synOCR.sqlite "SELECT INPUTDIR FROM config WHERE active='1'" 2>/dev/null | sort | uniq > "${monitored_folders}_tmp"
 
-        if [ "$(cat "${monitored_folders}" 2>/dev/null)" != "$(cat "${monitored_folders}_tmp")" ]; then
+        if ! cmp -s "${monitored_folders}" "${monitored_folders}_tmp" 2>/dev/null; then
             if [ "${dsm_major}" -ge 7 ] && [ "$monitoring_user" = root ]; then
                 # if inotify was started by root, it cannot be restarted by the user synOCR via the GUI
                 echo ' 
@@ -147,16 +173,36 @@ if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
     else
         release_channel=release
     fi
-    
-    server_url=$(curl -s "https://raw.githubusercontent.com/geimist/synOCR/master/VERSION" | jq -r '.serverURL')
-    server_info=$(wget --no-check-certificate --timeout=20 --tries=3 -q -O - "${server_url}?file=VERSION" )
-    online_version=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".version )
-    downloadUrl=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".downloadUrl )
-    changeLogUrl=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".changeLogUrl )
+
+    online_version=""
+    downloadUrl=""
+    changeLogUrl=""
+    update_cache_file="${cache_dir}/main_update_info_dsm${dsm_major}_${release_channel}.cache"
+    if [ -f "${update_cache_file}" ]; then
+        read -r update_cache_ts < "${update_cache_file}"
+        if [[ "${update_cache_ts}" =~ ^[0-9]+$ ]] && [ $((now_epoch - update_cache_ts)) -lt "${update_cache_ttl}" ]; then
+            old_ifs="${IFS}"
+            IFS=$'\t' read -r _ online_version downloadUrl changeLogUrl < "${update_cache_file}"
+            IFS="${old_ifs}"
+        fi
+    fi
+    if [ -z "${online_version}" ] && command -v curl >/dev/null 2>&1 && command -v wget >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+        server_url=$(curl -fsSL --connect-timeout 2 --max-time 4 "https://raw.githubusercontent.com/geimist/synOCR/master/VERSION" | jq -r '.serverURL' 2>/dev/null)
+        if [ -n "${server_url}" ] && [ "${server_url}" != "null" ]; then
+            server_info=$(wget --no-check-certificate --timeout=4 --tries=1 -q -O - "${server_url}?file=VERSION" 2>/dev/null)
+            online_version=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".version 2>/dev/null)
+            downloadUrl=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".downloadUrl 2>/dev/null)
+            changeLogUrl=$(echo "${server_info}" | jq -r .dsm.dsm"${dsm_major}"."${release_channel}".changeLogUrl 2>/dev/null)
+            printf '%s\t%s\t%s\t%s\n' "${now_epoch}" "${online_version}" "${downloadUrl}" "${changeLogUrl}" > "${update_cache_file}"
+        fi
+    fi
 
     local_version=$(grep "^version" /var/packages/synOCR/INFO  | cut -d '"' -f2)
-    highest_version=$(printf "%s\n%s" "${online_version}" "${local_version}" | sort -V | tail -n1)
-    if [[ "${local_version}" != "${highest_version}" ]] ; then
+    highest_version=""
+    if [ -n "${online_version}" ] && [ "${online_version}" != "null" ] && [ -n "${downloadUrl}" ] && [ "${downloadUrl}" != "null" ] && [ -n "${changeLogUrl}" ] && [ "${changeLogUrl}" != "null" ]; then
+        highest_version=$(printf "%s\n%s" "${online_version}" "${local_version}" | sort -V | tail -n1)
+    fi
+    if [ -n "${highest_version}" ] && [[ "${local_version}" != "${highest_version}" ]] ; then
         echo ' 
         <h5 class="text-center">
             <a href="'"${downloadUrl}"'" onclick="window.open(this.href); return false;" class="pulsate" style="font-size: 0.7rem;">'"${lang_main_update_available}"' [DOWNLOAD '"${local_version}"' ➜ '"${online_version}"' </a>
@@ -171,7 +217,7 @@ if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
     </h5>'
 
 # check Docker and show indicator icon:
-    if [ ! "$(which docker)" ]; then
+    if ! command -v docker >/dev/null 2>&1; then
         echo '
         <p class="text-center synocr-text-red mb-5">'"${lang_attention}"':<br>'"${lang_main_dockerfailed1}"'<br>'"${lang_main_dockerfailed2}"'</p>
         <div class="float-end">
@@ -217,6 +263,9 @@ if [[ "${page}" == "main" ]] || [[ "${page}" == "" ]]; then
         profilename="$(echo "${value}" | awk -F'\t' '{print $2}')"
         [ ! -d "${dir}" ] && invalid_input_dir="${invalid_input_dir}${profilename} ${dir}<br>"
     done <<< "$(sqlite3 -separator $'\t' /usr/syno/synoman/webman/3rdparty/synOCR/etc/synOCR.sqlite "SELECT INPUTDIR, profile FROM config WHERE active='1'" 2>/dev/null )" 
+    old_ifs="${IFS}"
+    IFS=$'\t' read -r stats_count_start_date stats_global_ocrcount stats_global_pagecount <<< "$(sqlite3 -separator $'\t' ./etc/synOCR.sqlite "SELECT COALESCE(MAX(CASE WHEN key='count_start_date' THEN value_1 END), ''), COALESCE(MAX(CASE WHEN key='global_ocrcount' THEN value_1 END), '0'), COALESCE(MAX(CASE WHEN key='global_pagecount' THEN value_1 END), '0') FROM system;" 2>/dev/null)"
+    IFS="${old_ifs}"
 
 # show start button, if DSM is DSM6 or user synOCR is in groups administrators AND docker:
     if [ "${dsm_major}" -eq 6 ] || { grep "^administrators" /etc/group | grep -q synOCR && grep "^docker" /etc/group | grep -q synOCR ; } ; then
@@ -294,8 +343,8 @@ echo '
                             echo '
                         </tr>
                         <tr>
-                            <td class="synocr-text-blue">'"${lang_main_totalsince}"' '"$(sqlite3 ./etc/synOCR.sqlite "SELECT value_1 FROM system WHERE key='count_start_date'")"' (PDF / '"${lang_main_pages}"'):</td>
-                            <td class="synocr-text-green">'"$(sqlite3 ./etc/synOCR.sqlite "SELECT value_1 FROM system WHERE key='global_ocrcount'")"' / '"$(sqlite3 ./etc/synOCR.sqlite "SELECT value_1 FROM system WHERE key='global_pagecount'")"'</td>
+                            <td class="synocr-text-blue">'"${lang_main_totalsince}"' '"${stats_count_start_date}"' (PDF / '"${lang_main_pages}"'):</td>
+                            <td class="synocr-text-green">'"${stats_global_ocrcount}"' / '"${stats_global_pagecount}"'</td>
                         </tr>
                     </tbody>
                 </table>

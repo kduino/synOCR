@@ -946,6 +946,44 @@ fi
         sqlite3 "${dbPath}" "INSERT INTO system (key, value_1) VALUES ('UUID', '${uuid}');"
     fi
 
+# create keyword trend tables:
+# ---------------------------------------------------------------------
+    sqlite3 "${dbPath}" "CREATE TABLE IF NOT EXISTS keyword_trend_runs
+                    (
+                        \"run_id\" INTEGER PRIMARY KEY,
+                        \"timestamp\" TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                        \"profile_id\" INTEGER,
+                        \"profile\" TEXT,
+                        \"input_filename\" TEXT,
+                        \"output_filename\" TEXT,
+                        \"input_path\" TEXT,
+                        \"output_path\" TEXT,
+                        \"token_count\" INTEGER DEFAULT (0),
+                        \"unique_token_count\" INTEGER DEFAULT (0)
+                    );"
+
+    sqlite3 "${dbPath}" "CREATE TABLE IF NOT EXISTS keyword_trend_items
+                    (
+                        \"item_id\" INTEGER PRIMARY KEY,
+                        \"run_id\" INTEGER NOT NULL,
+                        \"method\" TEXT NOT NULL,
+                        \"rank\" INTEGER NOT NULL,
+                        \"term\" TEXT NOT NULL,
+                        \"score\" REAL NOT NULL
+                    );"
+
+    sqlite3 "${dbPath}" "CREATE TABLE IF NOT EXISTS keyword_trend_corpus
+                    (
+                        \"term\" TEXT PRIMARY KEY,
+                        \"doc_freq\" INTEGER NOT NULL DEFAULT (0),
+                        \"last_seen\" TEXT
+                    );"
+
+    sqlite3 "${dbPath}" "CREATE INDEX IF NOT EXISTS idx_keyword_trend_items_method_term
+                                    ON keyword_trend_items(method, term);"
+    sqlite3 "${dbPath}" "CREATE INDEX IF NOT EXISTS idx_keyword_trend_items_run
+                                    ON keyword_trend_items(run_id);"
+
 # adjust permissions:
 # ---------------------------------------------------------------------
     [ "$(whoami)" = root ] && chmod 766 "${dbPath}"
@@ -961,4 +999,3 @@ exit 0
 # ➜ edit.sh:            "$page" == "edit" Profil einlesen anpassen
 # ➜ edit.sh:            GUI Element ggf. einfügen / anpassen
 # ➜ synOCR.sh:          DB-Einlesen anpassen
-

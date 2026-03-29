@@ -119,6 +119,12 @@
     fi
     
     "${set_var}" "${var}" "page" ""
+    # Clear transient trend AJAX vars so they don't leak into the next request
+    "${set_var}" "${var}" "trend_partial" ""
+    "${set_var}" "${var}" "trend_ajax" ""
+    "${set_var}" "${var}" "trend_add_term" ""
+    "${set_var}" "${var}" "trend_offset" ""
+    "${set_var}" "${var}" "trend_limit" ""
 
 
 # Layout - Open basic framework incl. navigation -
@@ -154,6 +160,7 @@ echo '
                 echo '
                 <div class="col-3 pr-1 border-end border-light border-5">
                     <ul class="nav nav-pills flex-column">'
+                        trend_label="${lang_page5:-Trends}"
 
                         # Startpage
                         if [[ "${mainpage}" == "main" ]]; then
@@ -185,6 +192,23 @@ echo '
                             <li class="nav-item">
                                 <a class="nav-link text-secondary" href="index.cgi?page=edit">
                                     <img class="svg me-3" src="images/settings_grey3@geimist.svg" height="25" width="25"/>'"${lang_page2}"'
+                                </a>
+                            </li>'
+                        fi
+
+                        # Trends
+                        if [[ "${mainpage}" == "trends" ]]; then
+                            echo '
+                            <li class="nav-item">
+                                <a class="nav-link active" style="background-color: #0086E5;" href="index.cgi?page=trends">
+                                    <img class="svg me-3" src="images/status_white@geimist.svg" height="25" width="25"/>'"${trend_label}"'
+                                </a>
+                            </li>'
+                        else
+                            echo '
+                            <li class="nav-item">
+                                <a class="nav-link text-secondary" href="index.cgi?page=trends">
+                                    <img class="svg me-3" src="images/status_grey3@geimist.svg" height="25" width="25"/>'"${trend_label}"'
                                 </a>
                             </li>'
                         fi
